@@ -1,0 +1,46 @@
+# stt: local speech-to-text for Norwegian and English
+
+Free, local replacement for Soniox, shared by Skrivned, Petrarca and batch scripts.
+
+**Status (22 Dec 2026):** in use by Skrivned on the Mac. Petrarca on alif is the next step. The model choice and its measurements are in `~/src/research/local-asr/README.md`.
+
+## How it transcribes
+1. **Chunking:** the recording is cut into consecutive chunks of at most 90 s, at the quietest half second (Silero VAD). Pianissimo runs out of GPU memory on hour-long input. No audio is dropped: Silero labelled an 80 s read passage as silence. A recording counts as silent only when Silero never passes 0.2 and the text is at most three words.
+2. **Pianissimo** (KlangAI, Parakeet 0.6B fine-tuned on Norwegian) transcribes every chunk: 98× real time on an M4 Pro.
+3. **English chunks go to Nordlyd 1.7B.** A chunk counts as English when its Pianissimo text has more English than Norwegian function words. Nordlyd (NbAiLab, Qwen3-ASR) is then told the language is English. On the Tana voice memos this cut disagreement from 7.2% to 3.4% and got names like Bildung, Fichte and Vygotsky right.
+   - The language is read from the text, not the audio: audio language ID labelled a quarter of Stian's English as Norwegian.
+   - Nordlyd told "Norwegian" on English speech translates it instead of transcribing.
+
+Vocabulary terms are passed to both models.
+
+## Use
+```
+stt transcribe memo.m4a                 # text to stdout
+stt transcribe --json a.wav b.wav       # one JSON object per file, with chunks, languages and engines
+stt transcribe --vocabulary-file terms.txt --language no talk.wav
+stt status                              # models present, server running?
+```
+
+- **The server** (`stt serve`, launchd agent `com.stian.stt`, log `~/Library/Logs/stt.log`) keeps the models loaded on 127.0.0.1:8778.
+  - `transcribe` uses it when it is running, and otherwise loads the models itself, which adds about 5 s.
+  - Requests under 3 min (dictation) go ahead of long files between chunks, so a batch job never blocks Skrivned.
+- **The HTTP API:**
+  - `POST /transcribe` takes `{"path": "/abs/file.wav", "language": "auto|no|en", "vocabulary": [...]}`.
+  - It returns `{text, language, duration, vad_peak, no_speech, elapsed, chunks: [{start, end, language, engine, text}]}`.
+  - `GET /health` reports whether the server is up.
+- **Audio input:** 16 kHz mono 16-bit WAV is read directly. This includes a WAV whose header was never finalised, such as one left by a crash. Any other format goes through ffmpeg.
+
+## Setup
+`./setup.sh` does the whole setup:
+- clones transcribe.cpp v0.5.1 into `vendor/` and applies `skald-qwen3-lang.patch` (Qwen3-ASR language names, from icebit-no/skald);
+- builds the shared library with Metal;
+- makes `.venv` with the Python binding;
+- downloads the three models to `~/.local/share/stt/models` (about 3 GB; override with `STT_MODELS`);
+- links `~/.local/bin/stt`;
+- loads the launchd agent.
+
+## Speed (M4 Pro, server warm)
+- **8 s dictation:** 0.8 s round trip.
+- **45 s Norwegian:** 1.2 s.
+- **6.5 h of memos, mostly English, so mostly Nordlyd:** see the local-asr README.
+- **Cold start (no server):** about 5 s to load the models, plus up to 15 s the first time Metal compiles its kernels after a rebuild.
