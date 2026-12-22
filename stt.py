@@ -39,8 +39,9 @@ PIANISSIMO = "pianissimo-no-Q8_0.gguf"
 NORDLYD = "nordlyd-asr-qwen17b-dec26preview-Q8_0.gguf"
 VAD = "silero-vad-v6.2-F32.gguf"
 
-MAX_CHUNK_S = 90.0   # Pianissimo runs out of GPU memory on hour-long input
-MIN_CHUNK_S = 45.0
+MAX_CHUNK_S = 30.0   # Pianissimo drops whole stretches of speech in longer input
+MIN_CHUNK_S = 15.0
+MIN_WORDS_PER_SPEECH_S = 0.6
 NO_SPEECH_PROB = 0.2  # below this everywhere, and almost no text: nothing was said
 INTERACTIVE_S = 180  # shorter requests (dictation) go ahead of long files between chunks
 
@@ -162,46 +163,79 @@ class Engine:
         finally:
             self._release()
 
-    def chunks(self, pcm: np.ndarray) -> tuple[list[tuple[int, int]], float]:
+    def chunks(self, pcm: np.ndarray) -> tuple[list[tuple[int, int, float]], float]:
         """Split the whole recording into consecutive chunks of at most
-        MAX_CHUNK_S, cut at the quietest half second between MIN_CHUNK_S and
-        MAX_CHUNK_S. No audio is dropped: Silero misses real speech (a read
-        passage in a quiet room scored as silence for 80 s), so it only picks
-        cut points. Also returns the highest speech probability seen."""
+        MAX_CHUNK_S, cut at the quietest half second after MIN_CHUNK_S.
+
+        No audio is dropped: Silero misses real speech (it scored an 80 s read
+        passage in a quiet room as silence), so it only picks cut points and
+        estimates how much speech each chunk holds. Returns (start, end,
+        speech seconds) per chunk and the highest speech probability seen."""
         res = self.vad.run(pcm)
         probs = np.asarray(res.probs, dtype=np.float32)
         frame = self.vad_model.vad_info.frame_samples
         peak = float(probs.max()) if len(probs) else 0.0
         win = max(1, int(0.5 * SR / frame))
         smooth = np.convolve(probs, np.ones(win) / win, mode="same") if len(probs) else probs
-        out, start, n = [], 0, len(pcm)
+        cuts, start, n = [], 0, len(pcm)
         while n - start > MAX_CHUNK_S * SR:
             lo = (start + int(MIN_CHUNK_S * SR)) // frame
             hi = min(len(smooth), (start + int(MAX_CHUNK_S * SR)) // frame)
             cut = (lo + int(np.argmin(smooth[lo:hi]))) * frame if hi > lo else start + int(MAX_CHUNK_S * SR)
-            out.append((start, cut))
+            cuts.append((start, cut))
             start = cut
-        out.append((start, n))
-        return out, peak
+        cuts.append((start, n))
+        speech = lambda s, e: float((probs[s // frame:e // frame] > 0.5).sum()) * frame / SR
+        return [(s, e, speech(s, e)) for s, e in cuts], peak
+
+    @staticmethod
+    def _thin(text: str, speech_s: float) -> bool:
+        """Pianissimo sometimes returns nothing, or a few words, for a stretch
+        of clear speech (37 s of conversation came back empty; its two halves
+        transcribed fine). Normal speech runs at 2-3 words a second."""
+        return speech_s > 4 and len(text.split()) < MIN_WORDS_PER_SPEECH_S * speech_s
+
+    def _pianissimo(self, piece: np.ndarray, speech_s: float, vocab, interactive: bool) -> str:
+        text = self._run(interactive, lambda: self.pian.run(piece, language="nb", vocabulary=vocab).text.strip())
+        if self._thin(text, speech_s) and len(piece) > 8 * SR:
+            half = len(piece) // 2
+            halves = [self._run(interactive, lambda p=p: self.pian.run(p, language="nb", vocabulary=vocab).text.strip())
+                      for p in (piece[:half], piece[half:])]
+            joined = " ".join(h for h in halves if h)
+            if len(joined.split()) > len(text.split()):
+                text = joined
+        return text
 
     def transcribe(self, pcm: np.ndarray, language: str = "auto", vocabulary: list[str] | None = None,
                    route: bool = True) -> dict:
         t0 = time.time()
         vocab = [v for v in (vocabulary or []) if v.strip()][:500] or None
+        nord_vocab = vocab if self.nord_vocab else None
         interactive = len(pcm) < INTERACTIVE_S * SR
         spans, vad_peak = self._run(interactive, lambda: self.chunks(pcm)) if len(pcm) else ([], 0.0)
         chunks = []
-        for s, e in spans:
-            piece = pcm[s:e]
-            text = self._run(interactive, lambda: self.pian.run(piece, language="nb", vocabulary=vocab).text.strip())
-            lang = language if language in ("en", "no") else text_language(text)
-            engine = "pianissimo"
-            if lang == "en" and route and self.nord is not None and text:
-                text = self._run(interactive, lambda: self.nord.run(
-                    piece, language="en", vocabulary=vocab if self.nord_vocab else None).text.strip())
-                engine = "nordlyd"
-            chunks.append({"start": round(s / SR, 2), "end": round(e / SR, 2),
-                           "language": lang, "engine": engine, "text": text})
+        for s, e, speech_s in spans:
+            text = self._pianissimo(pcm[s:e], speech_s, vocab, interactive)
+            chunks.append({"start": round(s / SR, 2), "end": round(e / SR, 2), "speech": round(speech_s, 1),
+                           "language": language if language in ("en", "no") else text_language(text),
+                           "engine": "pianissimo", "text": text})
+
+        langs = [c["language"] for c in chunks if c["text"]]
+        main_lang = language if language in ("en", "no") else (max(set(langs), key=langs.count) if langs else "no")
+        if self.nord is not None and route:
+            for c, (s, e, speech_s) in zip(chunks, spans):
+                thin = self._thin(c["text"], speech_s)
+                if thin and not c["text"]:
+                    c["language"] = main_lang
+                if c["language"] == "en" and c["text"] or thin:
+                    lang = "en" if c["language"] == "en" else "nb"
+                    redo = self._run(interactive, lambda: self.nord.run(
+                        pcm[s:e], language=lang, vocabulary=nord_vocab).text.strip())
+                    # English always goes to Nordlyd; a thin Norwegian chunk
+                    # only takes Nordlyd's text when it has more words.
+                    if c["language"] == "en" or len(redo.split()) > len(c["text"].split()):
+                        c["text"], c["engine"] = redo, "nordlyd"
+
         texts = [c["text"] for c in chunks if c["text"]]
         # Pianissimo writes a stray word or number over room tone.
         if vad_peak < NO_SPEECH_PROB and len(" ".join(texts).split()) <= 3:

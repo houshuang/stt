@@ -5,11 +5,15 @@ Free, local replacement for Soniox, shared by Skrivned, Petrarca and batch scrip
 **Status (22 Dec 2026):** in use by Skrivned on the Mac. Petrarca on alif is the next step. The model choice and its measurements are in `~/src/research/local-asr/README.md`.
 
 ## How it transcribes
-1. **Chunking:** the recording is cut into consecutive chunks of at most 90 s, at the quietest half second (Silero VAD). Pianissimo runs out of GPU memory on hour-long input. No audio is dropped: Silero labelled an 80 s read passage as silence. A recording counts as silent only when Silero never passes 0.2 and the text is at most three words.
-2. **Pianissimo** (KlangAI, Parakeet 0.6B fine-tuned on Norwegian) transcribes every chunk: 98× real time on an M4 Pro.
+1. **Chunking:** the recording is cut into consecutive chunks of at most 30 s, at the quietest half second after 15 s (Silero VAD). No audio is dropped, because Silero labelled an 80 s read passage as silence. Silero only picks the cut points and estimates how much speech each chunk holds.
+2. **Pianissimo** (KlangAI, Parakeet 0.6B fine-tuned on Norwegian) transcribes every chunk: about 98× real time on an M4 Pro.
+   - **Check for missing text:** Pianissimo sometimes returns nothing for a stretch of clear speech. 37 s of conversation came back empty, while its two halves transcribed fine.
+   - A chunk with fewer than 0.6 words per second of detected speech is retried in halves.
+   - If it is still thin, Nordlyd transcribes it in the recording's main language, and its text is used when it has more words.
 3. **English chunks go to Nordlyd 1.7B.** A chunk counts as English when its Pianissimo text has more English than Norwegian function words. Nordlyd (NbAiLab, Qwen3-ASR) is then told the language is English. On the Tana voice memos this cut disagreement from 7.2% to 3.4% and got names like Bildung, Fichte and Vygotsky right.
    - The language is read from the text, not the audio: audio language ID labelled a quarter of Stian's English as Norwegian.
    - Nordlyd told "Norwegian" on English speech translates it instead of transcribing.
+4. **Silence:** a recording counts as silent only when Silero never passes 0.2 and the text is at most three words. Pianissimo writes a stray "20" over room tone.
 
 Vocabulary terms are passed to both models.
 
