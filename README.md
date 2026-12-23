@@ -31,6 +31,9 @@ stt status                              # models present, server running?
 - **The HTTP API:**
   - `POST /transcribe` takes `{"path": "/abs/file.wav", "language": "auto|no|en", "vocabulary": [...]}`.
   - It returns `{text, language, duration, vad_peak, no_speech, elapsed, chunks: [{start, end, language, engine, text}]}`.
+  - **While recording:** the same request with `"partial": true` transcribes the chunks of a growing WAV that later audio can't change, and returns `{live, chunks_done, new_chunks, transcribed, elapsed}`. Repeat it every few seconds.
+    - The final request, with the same path, vocabulary and language, reuses those chunks (`early_chunks` counts them), so only the last 31 s or less is left to do.
+    - Shorter chunks (6–15 s) saved under a second more, but raised disagreement on `en-adulted` from 5.1% to 7.6% (23 Dec 2026).
   - `GET /health` reports whether the server is up.
 - **Audio input:** 16 kHz mono 16-bit WAV is read directly. This includes a WAV whose header was never finalised, such as one left by a crash. Any other format goes through ffmpeg.
 
@@ -46,5 +49,6 @@ stt status                              # models present, server running?
 ## Speed (M4 Pro, server warm)
 - **8 s dictation:** 0.8 s round trip.
 - **45 s Norwegian:** 1.2 s.
+- **220 s English:** 12.4 s after the recording ends, or 1.5 s when it was transcribed while recording (busy machine).
 - **6.5 h of memos, mostly English, so mostly Nordlyd:** see the local-asr README.
 - **Cold start (no server):** about 5 s to load the models, plus up to 15 s the first time Metal compiles its kernels after a rebuild.

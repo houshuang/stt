@@ -27,6 +27,7 @@ import threading
 import time
 import urllib.request
 import wave
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -43,6 +44,8 @@ MAX_CHUNK_S = 30.0   # Pianissimo drops whole stretches of speech in longer inpu
 MIN_CHUNK_S = 15.0
 MIN_WORDS_PER_SPEECH_S = 0.6
 NO_SPEECH_PROB = 0.2  # below this everywhere, and almost no text: nothing was said
+LIVE_MARGIN_S = 1.0  # audio that must follow a cut window before a growing recording is cut there
+LIVE_SESSIONS = 4    # growing recordings remembered at once
 INTERACTIVE_S = 180  # shorter requests (dictation) go ahead of long files between chunks
 
 
@@ -114,6 +117,21 @@ def text_language(text: str) -> str:
 
 # ---------------------------------------------------------------- engine
 
+def clean_vocab(vocabulary: list[str] | None) -> list[str] | None:
+    return [v for v in (vocabulary or []) if v.strip()][:500] or None
+
+
+class LiveSession:
+    """The part of a still-growing recording that is already transcribed."""
+
+    def __init__(self, key):
+        self.key = key       # language, vocabulary and routing the chunks were made with
+        self.lock = threading.Lock()
+        self.pos = 0         # samples covered by `chunks`
+        self.chunks: list[dict] = []
+        self.vad_peak = 0.0
+
+
 class Engine:
     def __init__(self, nordlyd: bool = True):
         t = time.time()
@@ -139,6 +157,8 @@ class Engine:
         self.cond = threading.Condition()
         self.busy = False
         self.waiting_interactive = 0
+        self.live: OrderedDict[str, LiveSession] = OrderedDict()
+        self.live_lock = threading.Lock()
 
     def _acquire(self, interactive: bool) -> None:
         with self.cond:
@@ -206,35 +226,90 @@ class Engine:
                 text = joined
         return text
 
-    def transcribe(self, pcm: np.ndarray, language: str = "auto", vocabulary: list[str] | None = None,
-                   route: bool = True) -> dict:
-        t0 = time.time()
-        vocab = [v for v in (vocabulary or []) if v.strip()][:500] or None
-        nord_vocab = vocab if self.nord_vocab else None
-        interactive = len(pcm) < INTERACTIVE_S * SR
-        spans, vad_peak = self._run(interactive, lambda: self.chunks(pcm)) if len(pcm) else ([], 0.0)
+    def _first_pass(self, pcm, spans, language, vocab, interactive, offset: int = 0) -> list[dict]:
         chunks = []
         for s, e, speech_s in spans:
             text = self._pianissimo(pcm[s:e], speech_s, vocab, interactive)
-            chunks.append({"start": round(s / SR, 2), "end": round(e / SR, 2), "speech": round(speech_s, 1),
+            chunks.append({"start": round((offset + s) / SR, 2), "end": round((offset + e) / SR, 2),
+                           "speech": round(speech_s, 1),
                            "language": language if language in ("en", "no") else text_language(text),
                            "engine": "pianissimo", "text": text})
+        return chunks
+
+    def _nordlyd(self, c: dict, piece: np.ndarray, vocab, interactive: bool) -> None:
+        lang = "en" if c["language"] == "en" else "nb"
+        redo = self._run(interactive, lambda: self.nord.run(
+            piece, language=lang, vocabulary=vocab if self.nord_vocab else None).text.strip())
+        # English always goes to Nordlyd; a thin Norwegian chunk
+        # only takes Nordlyd's text when it has more words.
+        if c["language"] == "en" or len(redo.split()) > len(c["text"].split()):
+            c["text"], c["engine"] = redo, "nordlyd"
+
+    def _session(self, path: str, key, create: bool) -> LiveSession | None:
+        with self.live_lock:
+            session = self.live.get(path)
+            if session is not None and session.key != key:
+                session = None
+            if session is None and create:
+                session = self.live[path] = LiveSession(key)
+                self.live.move_to_end(path)
+                while len(self.live) > LIVE_SESSIONS:
+                    self.live.popitem(last=False)
+            return session
+
+    def advance(self, path: str, pcm: np.ndarray, language: str = "auto",
+                vocabulary: list[str] | None = None, route: bool = True) -> dict:
+        """Transcribe the chunks of a growing recording that later audio can
+        no longer change. `transcribe` with the same path picks them up."""
+        t0 = time.time()
+        vocab = clean_vocab(vocabulary)
+        session = self._session(path, (language, tuple(vocab or ()), route), create=True)
+        done = 0
+        with session.lock:
+            while len(pcm) - session.pos > (MAX_CHUNK_S + LIVE_MARGIN_S) * SR:
+                rest = pcm[session.pos:session.pos + int((MAX_CHUNK_S + LIVE_MARGIN_S) * SR)]
+                spans, peak = self._run(True, lambda: self.chunks(rest))
+                span = spans[0]
+                c = self._first_pass(rest, [span], language, vocab, True, session.pos)[0]
+                # A thin chunk is settled at the end, in the recording's main language.
+                if (self.nord is not None and route and c["language"] == "en" and c["text"]
+                        and not self._thin(c["text"], span[2])):
+                    self._nordlyd(c, rest[span[0]:span[1]], vocab, True)
+                session.chunks.append(c)
+                session.vad_peak = max(session.vad_peak, peak)
+                session.pos += span[1]
+                done += 1
+            return {"live": True, "chunks_done": len(session.chunks), "new_chunks": done,
+                    "transcribed": round(session.pos / SR, 2), "elapsed": round(time.time() - t0, 2)}
+
+    def transcribe(self, pcm: np.ndarray, language: str = "auto", vocabulary: list[str] | None = None,
+                   route: bool = True, path: str | None = None) -> dict:
+        t0 = time.time()
+        vocab = clean_vocab(vocabulary)
+        session = self._session(path, (language, tuple(vocab or ()), route), create=False) if path else None
+        chunks, pos, vad_peak = [], 0, 0.0
+        if session is not None:
+            with session.lock:  # waits for a chunk that is being transcribed right now
+                if session.pos <= len(pcm):
+                    chunks, pos, vad_peak = [dict(c) for c in session.chunks], session.pos, session.vad_peak
+        early = len(chunks)
+        rest = pcm[pos:]
+        interactive = len(rest) < INTERACTIVE_S * SR
+        spans, peak = self._run(interactive, lambda: self.chunks(rest)) if len(rest) else ([], 0.0)
+        vad_peak = max(vad_peak, peak)
+        chunks += self._first_pass(rest, spans, language, vocab, interactive, pos)
 
         langs = [c["language"] for c in chunks if c["text"]]
         main_lang = language if language in ("en", "no") else (max(set(langs), key=langs.count) if langs else "no")
         if self.nord is not None and route:
-            for c, (s, e, speech_s) in zip(chunks, spans):
-                thin = self._thin(c["text"], speech_s)
+            for c in chunks:
+                if c["engine"] == "nordlyd":
+                    continue
+                thin = self._thin(c["text"], c["speech"])
                 if thin and not c["text"]:
                     c["language"] = main_lang
                 if c["language"] == "en" and c["text"] or thin:
-                    lang = "en" if c["language"] == "en" else "nb"
-                    redo = self._run(interactive, lambda: self.nord.run(
-                        pcm[s:e], language=lang, vocabulary=nord_vocab).text.strip())
-                    # English always goes to Nordlyd; a thin Norwegian chunk
-                    # only takes Nordlyd's text when it has more words.
-                    if c["language"] == "en" or len(redo.split()) > len(c["text"].split()):
-                        c["text"], c["engine"] = redo, "nordlyd"
+                    self._nordlyd(c, pcm[round(c["start"] * SR):round(c["end"] * SR)], vocab, interactive)
 
         texts = [c["text"] for c in chunks if c["text"]]
         # Pianissimo writes a stray word or number over room tone.
@@ -248,6 +323,7 @@ class Engine:
             "vad_peak": round(vad_peak, 3),
             "no_speech": not texts,
             "elapsed": round(time.time() - t0, 2),
+            "early_chunks": early,
             "chunks": chunks,
         }
 
@@ -278,10 +354,16 @@ def serve(port: int, nordlyd: bool) -> None:
             try:
                 req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
                 pcm = load_audio(req["path"])
-                res = engine.transcribe(pcm, req.get("language", "auto"), req.get("vocabulary"),
-                                        req.get("route", True))
+                options = (req.get("language", "auto"), req.get("vocabulary"), req.get("route", True))
+                if req.get("partial"):
+                    res = engine.advance(req["path"], pcm, *options)
+                    if res["new_chunks"]:
+                        log(f"{Path(req['path']).name}: {res['transcribed']}s transcribed while recording, "
+                            f"{res['new_chunks']} new chunks in {res['elapsed']}s")
+                    return self._send(200, res)
+                res = engine.transcribe(pcm, *options, path=req["path"])
                 log(f"{Path(req['path']).name}: {res['duration']}s audio in {res['elapsed']}s, "
-                    f"{len(res['chunks'])} chunks, {res['language']}")
+                    f"{len(res['chunks'])} chunks ({res['early_chunks']} early), {res['language']}")
                 self._send(200, res)
             except Exception as exc:  # the caller keeps its audio and shows this
                 log(f"error: {exc!r}")
