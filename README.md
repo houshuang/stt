@@ -52,3 +52,6 @@ stt status                              # models present, server running?
 - **220 s English:** 12.4 s after the recording ends, or 1.5 s when it was transcribed while recording (busy machine).
 - **6.5 h of memos, mostly English, so mostly Nordlyd:** see the local-asr README.
 - **Cold start (no server):** about 5 s to load the models, plus up to 15 s the first time Metal compiles its kernels after a rebuild.
+
+## License
+[MIT](LICENSE). `skald-qwen3-lang.patch` comes from [Skald](https://github.com/icebit-no/skald) and modifies [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp), both MIT: see [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES). The models `setup.sh` downloads have their own licences.
